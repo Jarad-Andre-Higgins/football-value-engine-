@@ -926,7 +926,9 @@ def test_the_command_builds_both_files_and_the_coupon_can_use_them(
         assert main(cli(world, paths)) == 0
     assert "The model against the market:" in caplog.text
     assert "Schedule (kick-off in UK time, then Africa/Douala)" in caplog.text
+    assert "Pick sheet over all markets: python -m src.picks --fixtures" in caplog.text
     assert "Next: python -m src.coupon --fixtures" in caplog.text
+    assert "--reference-bookmaker pinnacle --anchor pinnacle" in caplog.text
     features = pd.read_parquet(paths["output"])
     assert len(features) == len(world.window)
     assert {"kickoff_time", *feature_columns()} <= set(features.columns)
@@ -956,6 +958,8 @@ def test_the_command_builds_both_files_and_the_coupon_can_use_them(
         "--weight", "0",
         "--bet-at", "bet365",
         "--reference-bookmaker", "pinnacle",
+        "--min-probability", "0.05",
+        "--max-odds", "8",
     ]  # fmt: skip
     assert coupon.main(args) == 0
     printed = capsys.readouterr().out
@@ -976,6 +980,7 @@ def test_the_next_command_names_the_sharpest_reference_there_is(
     with caplog.at_level(logging.INFO):
         assert main(cli(world, paths, model=False)) == 0
     assert "--bet-at bet365 --reference-bookmaker pinnacle" in caplog.text
+    assert "--bet-at bet365 --anchor pinnacle" in caplog.text  # the pick sheet's
     caplog.clear()
     table = pd.read_csv(paths["fixtures"])
     table.drop(columns=["PSH", "PSD", "PSA", "P>2.5", "P<2.5"]).to_csv(
@@ -984,6 +989,8 @@ def test_the_next_command_names_the_sharpest_reference_there_is(
     with caplog.at_level(logging.INFO):
         assert main(cli(world, paths, model=False)) == 0
     assert "--bet-at bet365 --reference-bookmaker market_avg" in caplog.text
+    assert "--reference-bookmaker market_avg --anchor market_avg" in caplog.text
+    assert "--bet-at bet365 --anchor market_avg" in caplog.text
 
 
 @pytest.mark.usefixtures("isolated_logging")

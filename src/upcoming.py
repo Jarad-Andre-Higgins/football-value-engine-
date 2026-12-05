@@ -9,7 +9,7 @@ meant in the backtest::
 
     fixtures.csv --(team registry)--> team ids and match ids
     match table + fixtures --(src.features)--> features of every fixture
-    fixtures.csv --> one row per price: Bet365, Pinnacle, market average, best
+    fixtures.csv --> one row per price: Bet365, Pinnacle (if the file has it), market average, best
 
 Nothing from the future is used. A fixture's features come from the matches
 played before it, exactly as they did when the model was trained, and a fixture
@@ -28,11 +28,17 @@ Usage::
 Matches that have already kicked off are left out (``--include-started`` keeps
 them), because they can no longer be bet on.
 
-then::
+then, the likeliest outcomes in every market with the lowest price worth taking::
+
+    python -m src.picks --fixtures data/processed/upcoming.parquet \\
+        --odds data/processed/upcoming_odds.csv --anchor market_avg --bet-at bet365
+
+and the value coupon, judged against the market average (the feed carries no
+Pinnacle prices any more)::
 
     python -m src.coupon --fixtures data/processed/upcoming.parquet \\
         --odds data/processed/upcoming_odds.csv --bet-at bet365 \\
-        --reference-bookmaker pinnacle
+        --reference-bookmaker market_avg --anchor market_avg
 """
 
 from __future__ import annotations
@@ -427,8 +433,9 @@ def history_notes(
     if gap > STALE_DAYS:
         notes.append(
             f"The match table ends on {last:%Y-%m-%d}, {gap} days before the first "
-            "fixture: later results are missing, so form and Elo are out of date. "
-            "Refresh with python -m src.ingest, python -m src.pipeline and "
+            "fixture. A gap of up to two weeks is normal around an international "
+            "break; otherwise later results are missing and form and Elo are out of "
+            "date. Refresh with python -m src.ingest, python -m src.pipeline and "
             "python -m src.enrich"
         )
     recent = history[history["date"] >= last - pd.Timedelta(RECENT_DAYS, unit="D")]
@@ -929,10 +936,17 @@ def main(argv: list[str] | None = None) -> int:
         (name for name in ("pinnacle", "market_avg") if name in books), None
     )
     log.info(
+        "Pick sheet over all markets: python -m src.picks --fixtures %s --odds %s "
+        "--bet-at bet365%s",
+        args.output,
+        args.odds_output,
+        f" --anchor {reference}" if reference else "",
+    )
+    log.info(
         "Next: python -m src.coupon --fixtures %s --odds %s --bet-at bet365%s",
         args.output,
         args.odds_output,
-        f" --reference-bookmaker {reference}" if reference else "",
+        f" --reference-bookmaker {reference} --anchor {reference}" if reference else "",
     )
     return 0
 

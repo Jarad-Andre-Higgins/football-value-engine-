@@ -23,12 +23,21 @@ Fixtures file: the feature rows of the upcoming matches, in the layout of
 ``features.parquet`` (``match_id`` and every model feature; ``league``, ``date``,
 ``home_team_id`` and ``away_team_id`` are used for display).
 
+Only 1X2 and over/under 2.5 come with prices in the free feed, so by default
+only those can be judged. ``--anchor BOOK`` fits the goal rates that BOOK's prices
+imply (see :mod:`src.implied`) and uses that board as the market's view of every
+other market, so prices you type in for any of the 55 markets (the template that
+``python -m src.picks`` writes) are judged against it too. ``--min-probability``
+and ``--max-odds`` keep the coupon to likely outcomes at short prices.
+
 Usage::
 
     python -m src.coupon --demo
     python -m src.coupon --fixtures upcoming.parquet --odds odds.csv --bankroll 50000
     python -m src.coupon --fixtures upcoming.parquet --odds odds.csv \\
         --reference-bookmaker pinnacle --bet-at bet365 betpawa
+    python -m src.coupon --fixtures upcoming.parquet --odds odds.csv prices.csv \\
+        --anchor market_avg --bet-at betpawa --min-probability 0.55 --max-odds 3
 
 ``python -m src.upcoming`` makes both files for the matches of a day.
 """
@@ -52,9 +61,11 @@ import yaml
 from src.blend import BLEND_PATH, load_model_weight
 from src.bundle import DEFAULT_MODEL_PATH, load_bundle, predict_rates
 from src.config import PROCESSED_DIR
+from src.demargin import DEFAULT_METHOD, METHODS, check_method
 from src.dixon_coles import DEFAULT_MAX_GOALS
 from src.entities import DEFAULT_REGISTRY_PATH, TeamRegistry
 from src.features import FEATURES_OUTPUT
+from src.implied import anchor_to_book, anchored_table
 from src.labels import describe_selection
 from src.leagues import LEAGUES
 from src.logging_config import setup_logging
@@ -97,6 +108,14 @@ COUPON_DIR: Final[Path] = PROCESSED_DIR / "coupons"
 TELEGRAM_LIMIT: Final[int] = 4096  # characters in one Telegram message
 DEFAULT_WEIGHT: Final[float] = ValueConfig().model_weight
 MIN_QUOTED_ODDS: Final[float] = 1.01  # bookmakers do not quote below this
+#: What the coupon command asks for unless told otherwise: outcomes that are more
+#: likely than not, at short prices. The wider defaults of :class:`ValueConfig`
+#: (5% and 8.0) stay what the backtests use, so their results remain comparable.
+COUPON_MIN_PROBABILITY: Final[float] = 0.50
+COUPON_MAX_ODDS: Final[float] = 3.0
+#: Summaries of several bookmakers that the odds feed carries: nobody offers these prices.
+SUMMARY_BOOKS: Final[tuple[str, ...]] = ("market_avg", "market_best")
+KEY: Final[list[str]] = ["match_id", "market_id", "selection"]
 #: Made-up bookmakers for the demo: (margin, noise in the price). Nothing real.
 DEMO_BOOKS: Final[dict[str, tuple[float, float]]] = {
     "sim_sharp": (0.03, 0.02),
@@ -119,6 +138,9 @@ class Coupon:
         stake_step: Stakes are rounded down to a multiple of this.
         notes: Data problems found on the way, in words.
         demo: True when the odds are simulated.
+        anchor_book: The bookmaker whose prices anchored the market view of every
+            market, or ``None`` when no anchor was asked for.
+        n_anchored: Fixtures that the anchor's prices fitted.
     """
 
     bets: pd.DataFrame
@@ -131,6 +153,8 @@ class Coupon:
     stake_step: float = 1.0
     notes: tuple[str, ...] = ()
     demo: bool = False
+    anchor_book: str | None = None
+    n_anchored: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -141,9 +165,10 @@ def clean_odds(
 ) -> tuple[pd.DataFrame, list[str]]:
     """Keep the usable rows of an odds table and say what was dropped.
 
-    Bookmaker names are lower-cased. A row is dropped when its price is not a
-    number above 1, its match is not among ``match_ids``, its market or selection
-    is unknown, or it repeats an earlier price (the last one is kept).
+    Bookmaker names are lower-cased. A row is dropped when its price is blank
+    (a template you only partly filled in), is not a number above 1, its match is
+    not among ``match_ids``, its market or selection is unknown, or it repeats an
+    earlier price (the last one is kept).
 
     Returns:
         The clean table (``ODDS_COLUMNS``) and one note per kind of problem.
@@ -158,7 +183,9 @@ def clean_odds(
     for column in ("match_id", "market_id", "selection"):
         table[column] = table[column].astype(str).str.strip()
     table["bookmaker"] = table["bookmaker"].astype(str).str.strip().str.lower()
-    table["odds"] = pd.to_numeric(table["odds"], errors="coerce")
+    written = table["odds"]
+    blank = written.isna() | written.astype(str).str.strip().eq("")
+    table["odds"] = pd.to_numeric(written, errors="coerce")
     notes: list[str] = []
 
     def drop(keep: pd.Series, reason: str, examples: pd.Series | None = None) -> None:
@@ -172,6 +199,7 @@ def clean_odds(
             notes.append(f"{lost} odds rows ignored: {reason}{shown}")
         table = table[keep]
 
+    drop(~blank, "price left blank")
     drop(
         np.isfinite(table["odds"]) & (table["odds"] > 1.0),
         "price is not a number above 1",
@@ -334,6 +362,93 @@ def _present(
     return ordered.loc[:, list(BET_COLUMNS)].reset_index(drop=True)
 
 
+def _anchor_view(
+    fixtures: pd.DataFrame, clean: pd.DataFrame, rho: float, book: str, method: str
+) -> tuple[pd.DataFrame, int, list[str]]:
+    """What one bookmaker's prices imply for every selection of the fixtures.
+
+    The book's 1X2 and over/under 2.5 prices fix a goal rate for each side of a
+    match (see :mod:`src.implied`); every market is then read off that board.
+
+    Returns:
+        ``match_id``, ``market_id``, ``selection``, ``p_anchor`` and
+        ``push_anchor`` for each fixture the prices fit, how many fixtures that
+        is, and notes on the fixtures that were left out.
+    """
+    fitted = anchor_to_book(
+        clean,
+        book,
+        rho,
+        match_ids=fixtures["match_id"],
+        method=method,
+        start=fixtures.set_index("match_id")[["lam_home", "lam_away"]],
+        otherwise="judged by the bookmakers' own prices instead",
+    )
+    view = anchored_table(fitted, rho)[[*KEY, "p_anchor", "push_anchor"]]
+    return view, len(fitted.rates), list(fitted.notes)
+
+
+def _market_view(
+    offers: pd.DataFrame, reference: str | None, weight: float
+) -> pd.DataFrame:
+    """Give every price the market's view of its selection as its reference.
+
+    A selection the reference bookmaker quotes keeps that bookmaker's de-margined
+    probability. Any other selection takes the anchored board's ``p_anchor``
+    when the offers carry one. ``reference_kind`` records which of the two it was.
+    A refunded stake on an anchored selection is priced on the same board, so its
+    refund chance is shrunk toward the model's by the same ``weight`` as the win
+    chance. Offers with neither view come back untouched, to be judged by the
+    value engine's own fallbacks.
+    """
+    nothing = pd.Series(np.nan, index=offers.index, dtype="float64")
+    direct = (
+        reference_from_bookmaker(offers, reference)
+        if reference is not None
+        else nothing
+    )
+    board = (
+        offers["p_anchor"].astype("float64")
+        if "p_anchor" in offers.columns
+        else nothing
+    )
+    view = direct.fillna(board)
+    if not view.notna().any():
+        return offers
+    kind = np.where(
+        direct.notna(), "reference book", np.where(board.notna(), "market-implied", "")
+    )
+    table = offers.assign(p_reference=view, reference_kind=kind)
+    if "push_anchor" in offers.columns:
+        on_board = (direct.isna() & board.notna()).to_numpy()
+        model_push = offers["push_probability"].to_numpy(dtype="float64")
+        board_push = offers["push_anchor"].to_numpy(dtype="float64")
+        table["push_probability"] = np.where(
+            on_board, (1.0 - weight) * board_push + weight * model_push, model_push
+        )
+    return table
+
+
+def held_back(offers: pd.DataFrame, config: ValueConfig) -> tuple[int, int]:
+    """Count the prices that have an edge but that a limit kept out.
+
+    Returns:
+        How many were held back by the smallest win chance and how many by the
+        range of odds. A price with both problems counts as an odds problem, the
+        order in which :func:`~src.value.find_value_bets` checks them.
+    """
+    if offers.empty or not {"status", "edge"} <= set(offers.columns):
+        return 0, 0
+    edge = offers["edge"].to_numpy(dtype="float64")
+    with np.errstate(invalid="ignore"):
+        clears = (edge > 0.0) & (edge >= config.min_edge)
+    status = offers["status"].to_numpy(dtype=object)
+    return (
+        int((clears & (status == "low_probability")).sum()),
+        int((clears & (status == "odds_out_of_range")).sum()),
+    )
+
+
 def make_coupon(
     fixtures: pd.DataFrame,
     odds: pd.DataFrame,
@@ -342,6 +457,8 @@ def make_coupon(
     config: ValueConfig | None = None,
     reference_bookmaker: str | None = None,
     bet_at: Iterable[str] | None = None,
+    anchor: str | None = None,
+    demargin: str = DEFAULT_METHOD,
     stake_step: float = 1.0,
     currency: str = "units",
     weight_source: str = "default",
@@ -362,6 +479,15 @@ def make_coupon(
         bet_at: Bookmakers you can bet at. The other bookmakers in ``odds`` are
             used only as the reference and are never recommended. ``None`` allows
             them all.
+        anchor: A bookmaker (or an average such as ``market_avg``) whose 1X2 and
+            over/under 2.5 prices are turned into goal rates for each fixture.
+            Every selection those rates price becomes the market's view of it, so
+            prices for markets that nobody quotes in bulk (BetPawa's, typed in by
+            hand) are judged too. A selection the reference bookmaker quotes keeps
+            that bookmaker's view; fixtures the anchor cannot price are judged as
+            if there were no anchor. ``None`` uses no anchor.
+        demargin: How the margin is removed from the anchor's prices (one of
+            :data:`src.demargin.METHODS`).
         stake_step: Stakes are rounded down to a multiple of this (0 for none).
         currency: Label for stakes in the text.
         weight_source: Words saying where ``config.model_weight`` came from.
@@ -374,11 +500,13 @@ def make_coupon(
 
     Raises:
         ValueError: If columns are missing, a match id repeats, ``stake_step``
-            is negative or ``bet_at`` names no bookmaker.
+            is negative, ``bet_at`` or ``anchor`` names no bookmaker, or
+            ``demargin`` is unknown.
     """
     config = config or ValueConfig()
     if stake_step < 0.0:
         raise ValueError(f"stake_step cannot be negative, got {stake_step}")
+    check_method(demargin)
     allowed = (
         None
         if bet_at is None
@@ -386,6 +514,10 @@ def make_coupon(
     )
     if allowed is not None and not allowed:
         raise ValueError("bet_at names no bookmaker")
+    anchor_book = None if anchor is None else anchor.strip().lower()
+    if anchor_book is not None and not anchor_book:
+        raise ValueError("anchor names no bookmaker")
+    n_anchored = 0
     missing = [
         c for c in ("match_id", "lam_home", "lam_away") if c not in fixtures.columns
     ]
@@ -414,6 +546,8 @@ def make_coupon(
             stake_step=stake_step,
             notes=tuple(notes),
             demo=demo,
+            anchor_book=anchor_book,
+            n_anchored=n_anchored,
         )
 
     if fixtures.empty:
@@ -428,30 +562,44 @@ def make_coupon(
     if offers.empty:
         return finish(_no_bets(), offers)
 
+    books = set(clean["bookmaker"])
     reference = reference_bookmaker.strip().lower() if reference_bookmaker else None
-    if reference is not None and reference not in set(clean["bookmaker"]):
+    if reference is not None and reference not in books:
         notes.append(
-            f"Reference bookmaker '{reference}' has no prices: "
-            "each bookmaker is judged by its own prices"
+            f"Reference bookmaker '{reference}' has no prices (the odds have: "
+            f"{', '.join(sorted(books))}): each bookmaker is judged by its own prices"
         )
         reference = None
-    if allowed is not None:
-        absent = sorted(allowed - set(clean["bookmaker"]))
+    if anchor_book is not None:
+        view, n_anchored, anchor_notes = _anchor_view(
+            fixtures, clean, rho, anchor_book, demargin
+        )
+        notes.extend(anchor_notes)
+        offers = offers.merge(view, on=KEY, how="left")
+    if allowed is None:
+        summaries = sorted(books & set(SUMMARY_BOOKS))
+        if summaries:
+            notes.append(
+                f"{', '.join(summaries)} summarise several bookmakers, so nobody "
+                "offers those prices: use --bet-at to choose where you bet"
+            )
+    else:
+        absent = sorted(allowed - books)
         if absent:
             notes.append(f"No prices from {', '.join(absent)}")
-        if reference is not None:
-            # the reference book's view is kept, its own prices are not for sale
-            offers = offers.assign(
-                p_reference=reference_from_bookmaker(offers, reference)
-            )
+    # The market's view is taken before the bookmakers are narrowed down: the
+    # reference and the anchor are not for sale, but they are what we judge by.
+    offers = _market_view(offers, reference, config.model_weight)
+    if allowed is not None:
         offers = offers[offers["bookmaker"].isin(allowed)].reset_index(drop=True)
         if offers.empty:
             return finish(_no_bets(), offers)
     result = find_value_bets(offers, config, reference_bookmaker=reference)
-    if allowed is not None and reference is not None:
-        result["reference_source"] = result["reference_source"].replace(
-            {"supplied": "reference book"}
-        )
+    if "reference_kind" in result.columns:
+        supplied = (result["reference_source"] == "supplied").to_numpy()
+        result.loc[supplied, "reference_source"] = result.loc[
+            supplied, "reference_kind"
+        ].to_numpy()
     result = round_stakes(result, config.bankroll, stake_step)
     bets = _present(result[result["status"] == "bet"], fixtures, config)
     return finish(bets, result)
@@ -479,6 +627,54 @@ def _bet_lines(number: int, bet: Any, coupon: Coupon) -> list[str]:
     return lines
 
 
+def _percent(value: float) -> str:
+    """A share as a percentage without needless decimals: ``0.04`` -> ``4%``, ``0.025`` -> ``2.5%``."""
+    return f"{value * 100:g}%"
+
+
+def _rule_lines(coupon: Coupon) -> list[str]:
+    """The rules this coupon was built under, so it can be read without the command."""
+    config = coupon.config
+    lines = [
+        (
+            f"Model weight {config.model_weight:.0%} ({coupon.weight_source}) · "
+            f"{config.kelly_fraction:g}× Kelly · min edge {_percent(config.min_edge)}"
+        ),
+        (
+            f"Win chance at least {_percent(config.min_probability)} · "
+            f"odds {config.min_odds:.2f} to {config.max_odds:.2f}"
+        ),
+    ]
+    if coupon.anchor_book is not None:
+        lines.append(
+            f"Market view: {coupon.anchor_book} prices of 1X2 and over/under 2.5, "
+            f"fitted for {coupon.n_anchored} of {coupon.n_fixtures} fixtures"
+        )
+    return lines
+
+
+def _held_back_line(coupon: Coupon) -> str | None:
+    """Say how many prices had an edge but sat outside the limits, if any."""
+    config = coupon.config
+    by_chance, by_odds = held_back(coupon.offers, config)
+    parts = []
+    if by_chance:
+        parts.append(
+            f"{by_chance} with a win chance below {_percent(config.min_probability)}"
+        )
+    if by_odds:
+        parts.append(
+            f"{by_odds} priced outside {config.min_odds:.2f} to {config.max_odds:.2f}"
+        )
+    if not parts:
+        return None
+    return (
+        f"Held back by your limits (edge of at least {_percent(config.min_edge)}): "
+        + ", ".join(parts)
+        + "."
+    )
+
+
 def format_coupon(coupon: Coupon) -> str:
     """The coupon as plain text, ready for Telegram (no markup to escape)."""
     config = coupon.config
@@ -486,15 +682,19 @@ def format_coupon(coupon: Coupon) -> str:
     if coupon.demo:
         lines.append("🧪 DEMO: simulated fixtures and odds, not real bets")
     bets = coupon.bets
+    held = _held_back_line(coupon)
     lines.append("")
     if bets.empty:
         lines.append(
-            f"No value bets: no price cleared the minimum edge of {config.min_edge:.0%} "
-            "after shrinking the model toward the market."
+            f"No value bets: no price cleared the minimum edge of {_percent(config.min_edge)} "
+            "after shrinking the model toward the market, within the limits below."
         )
         lines.append(
             f"Checked {len(coupon.offers):,} prices across {coupon.n_fixtures} fixtures."
         )
+        lines.extend(_rule_lines(coupon))
+        if held:
+            lines.extend(["", held])
     else:
         total = float(bets["stake"].sum())
         step = coupon.stake_step
@@ -503,12 +703,11 @@ def format_coupon(coupon: Coupon) -> str:
             f"{_money(total, step)} {coupon.currency} "
             f"({total / config.bankroll:.1%} of a {_money(config.bankroll, step)} bankroll)"
         )
-        lines.append(
-            f"Model weight {config.model_weight:.0%} ({coupon.weight_source}) · "
-            f"{config.kelly_fraction:g}× Kelly · min edge {config.min_edge:.0%}"
-        )
+        lines.extend(_rule_lines(coupon))
         for number, bet in enumerate(bets.itertuples(index=False), start=1):
             lines.extend(["", *_bet_lines(number, bet, coupon)])
+        if held:
+            lines.extend(["", held])
         lines.append("")
         lines.append(
             "Edge is the expected profit per unit staked, after shrinking the model "
@@ -607,6 +806,30 @@ def _read_table(path: Path) -> pd.DataFrame:
     raise ValueError(f"{path.name}: expected a .parquet or .csv file")
 
 
+def _read_odds(paths: Iterable[Path]) -> pd.DataFrame:
+    """Read one or more odds files and stack their rows.
+
+    Each file keeps only the odds columns it has, so a price template with extra
+    columns joins a bare feed without trouble. A file that lacks a required
+    column is rejected by name.
+    """
+    frames = []
+    for path in paths:
+        table = _read_table(path)
+        missing = [column for column in ODDS_COLUMNS if column not in table.columns]
+        if missing:
+            raise ValueError(f"odds is missing columns: {missing} (in {path.name})")
+        table = table.loc[:, list(ODDS_COLUMNS)]
+        if table["odds"].isna().all():
+            table = table.assign(odds=table["odds"].astype("float64"))
+        frames.append(table)
+    if not frames:
+        raise ValueError("no odds file given")
+    # an empty file adds nothing, and joining it can change the columns' types
+    filled = [table for table in frames if not table.empty]
+    return pd.concat(filled or frames[:1], ignore_index=True)
+
+
 def _add_names(fixtures: pd.DataFrame, registry_path: Path) -> pd.DataFrame:
     """Add ``home_name`` and ``away_name`` from the team registry where it knows the team."""
     if "home_team_id" not in fixtures.columns or "away_team_id" not in fixtures.columns:
@@ -660,7 +883,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     inputs.add_argument(
         "--fixtures", type=Path, help="features of the upcoming matches"
     )
-    inputs.add_argument("--odds", type=Path, help="bookmaker odds, one row per price")
+    inputs.add_argument(
+        "--odds",
+        type=Path,
+        nargs="+",
+        metavar="FILE",
+        help="bookmaker odds, one row per price; several files are joined (the "
+        "feed, and the price template you filled in)",
+    )
     inputs.add_argument(
         "--features", type=Path, default=FEATURES_OUTPUT, help="for --demo"
     )
@@ -687,7 +917,44 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     rules.add_argument("--max-stake-fraction", type=float, default=0.02)
     rules.add_argument("--max-total-fraction", type=float, default=0.10)
     rules.add_argument(
+        "--min-probability",
+        type=float,
+        default=COUPON_MIN_PROBABILITY,
+        help="smallest win chance to bet on, after shrinkage (default %(default)s)",
+    )
+    rules.add_argument(
+        "--min-odds",
+        type=float,
+        default=ValueConfig().min_odds,
+        help="shortest price to bet at",
+    )
+    rules.add_argument(
+        "--max-odds",
+        type=float,
+        default=COUPON_MAX_ODDS,
+        help="longest price to bet at (default %(default)s)",
+    )
+    rules.add_argument(
+        "--bets-per-match",
+        type=int,
+        default=ValueConfig().max_bets_per_match,
+        help="bets allowed on one match; bets on one match are correlated",
+    )
+    rules.add_argument(
         "--reference-bookmaker", help="a sharp bookmaker to judge prices by"
+    )
+    rules.add_argument(
+        "--anchor",
+        metavar="BOOKMAKER",
+        help="fit the goal rates this bookmaker's 1X2 and over/under 2.5 prices "
+        "imply (market_avg is a good choice) and use them as the market's view "
+        "of every market",
+    )
+    rules.add_argument(
+        "--demargin",
+        choices=METHODS,
+        default=DEFAULT_METHOD,
+        help="how the margin is removed from the --anchor prices",
     )
     rules.add_argument(
         "--bet-at",
@@ -748,8 +1015,12 @@ def main(argv: list[str] | None = None) -> int:
             bankroll=args.bankroll,
             kelly_fraction=args.kelly_fraction,
             min_edge=args.min_edge,
+            min_odds=args.min_odds,
+            max_odds=args.max_odds,
+            min_probability=args.min_probability,
             max_stake_fraction=args.max_stake_fraction,
             max_total_fraction=args.max_total_fraction,
+            max_bets_per_match=args.bets_per_match,
             min_stake=max(args.stake_step, 0.0),
         )
         source = args.features if args.demo else args.fixtures
@@ -769,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
             odds = simulated_odds(price_fixtures(fixtures, rho), seed=args.seed)
             reference = args.reference_bookmaker or "sim_sharp"
         else:
-            odds = _read_table(args.odds)
+            odds = _read_odds(args.odds)
             reference = args.reference_bookmaker
         coupon = make_coupon(
             fixtures,
@@ -778,6 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
             config=config,
             reference_bookmaker=reference,
             bet_at=args.bet_at,
+            anchor=args.anchor,
+            demargin=args.demargin,
             stake_step=args.stake_step,
             currency=args.currency,
             weight_source=weight_source,

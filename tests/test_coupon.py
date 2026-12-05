@@ -14,17 +14,23 @@ import pandas as pd
 import pytest
 
 from src import logging_config
-from src.bundle import build_bundle, load_bundle, predict_rates, save_bundle
+from src.bundle import load_bundle, predict_rates
 from src.coupon import (
     BET_COLUMNS,
+    COUPON_MAX_ODDS,
+    COUPON_MIN_PROBABILITY,
     DEMO_BOOKS,
     MIN_QUOTED_ODDS,
+    ODDS_COLUMNS,
+    SUMMARY_BOOKS,
     Coupon,
     _add_names,
     _display,
+    _read_odds,
     build_offers,
     clean_odds,
     format_coupon,
+    held_back,
     main,
     make_coupon,
     pretty_team,
@@ -34,14 +40,10 @@ from src.coupon import (
     simulated_odds,
     split_message,
 )
-from src.evaluate import Calibration
-from src.features import build_features
 from src.markets import fixture_markets
-from src.model import ModelParams, fit_boosters, training_mask
+from src.upcoming import BOOK_LABELS
 from src.value import ValueConfig
-from tests.test_features import make_matches
 
-FAST = ModelParams(n_estimators=25, num_leaves=4, min_child_samples=10, num_threads=1)
 RHO = -0.05
 STAMP = datetime(2026, 11, 6, 9, 0, tzinfo=UTC)  # a Friday
 TRUST_MODEL = ValueConfig(model_weight=1.0)
@@ -767,28 +769,6 @@ def test_demo_coupons_are_kept_apart_and_empty_ones_still_leave_a_record(
 # --------------------------------------------------------------------------- #
 # The command
 # --------------------------------------------------------------------------- #
-@pytest.fixture(scope="module")
-def artifacts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    root = tmp_path_factory.mktemp("coupon")
-    features = build_features(make_matches(n_teams=16, seasons=7, seed=3))
-    mask = training_mask(features)
-    last = features.loc[mask, "date"].max()
-    boosters = fit_boosters(
-        features, mask, FAST, as_of=last + pd.Timedelta(1, unit="D")
-    )
-    bundle = build_bundle(
-        boosters,
-        Calibration(scale_home=1.02, scale_away=0.97, rho=-0.06),
-        FAST,
-        trained_through=last,
-        n_train_rows=int(mask.sum()),
-        metrics={},
-    )
-    save_bundle(bundle, root / "xg_model.pkl")
-    features.to_parquet(root / "features.parquet", index=False)
-    return {"model": root / "xg_model.pkl", "features": root / "features.parquet"}
-
-
 def common(tmp_path: Path, art: dict[str, Path]) -> list[str]:
     return [
         "--model", str(art["model"]),
@@ -980,3 +960,518 @@ def test_the_command_line_refuses_confusing_combinations(
         with pytest.raises(SystemExit) as stopped:
             main(args)
         assert stopped.value.code == 2
+
+
+# --------------------------------------------------------------------------- #
+# Blank prices, and several files of them
+# --------------------------------------------------------------------------- #
+def test_blank_prices_are_reported_apart_from_prices_that_are_wrong() -> None:
+    odds = pd.DataFrame(
+        {
+            "match_id": ["M1"] * 6,
+            "bookmaker": ["betpawa"] * 6,
+            "market_id": ["1X2", "1X2", "1X2", "OU:2.5", "OU:2.5", "BTTS"],
+            "selection": ["home", "draw", "away", "over", "under", "yes"],
+            "odds": [None, "", "  ", "abc", 0.9, 2.0],
+        }
+    )
+    clean, notes = clean_odds(odds, ["M1"])
+    assert clean["selection"].tolist() == ["yes"]
+    assert notes == [
+        "3 odds rows ignored: price left blank",
+        "2 odds rows ignored: price is not a number above 1",
+    ]
+
+
+def test_a_template_nobody_filled_in_is_all_blank_prices(tmp_path: Path) -> None:
+    template = tmp_path / "picks.csv"
+    template.write_text(
+        "match_id,bookmaker,market_id,selection,odds\n"
+        "M1,betpawa,BTTS,yes,\nM1,betpawa,OU:1.5,over,\n",
+        encoding="utf-8",
+    )
+    clean, notes = clean_odds(pd.read_csv(template), ["M1"])
+    assert clean.empty and notes == ["2 odds rows ignored: price left blank"]
+
+
+def test_odds_files_are_stacked_keeping_only_the_odds_columns(tmp_path: Path) -> None:
+    row = {
+        "match_id": ["M1"],
+        "bookmaker": ["x"],
+        "market_id": ["1X2"],
+        "selection": ["home"],
+    }
+    pd.DataFrame({**row, "odds": [2.0], "extra": [1]}).to_csv(
+        tmp_path / "a.csv", index=False
+    )
+    pd.DataFrame({**row, "odds": [np.nan]}).to_csv(tmp_path / "b.csv", index=False)
+    joined = _read_odds([tmp_path / "a.csv", tmp_path / "b.csv"])
+    assert list(joined.columns) == list(ODDS_COLUMNS) and len(joined) == 2
+    assert joined["odds"].isna().tolist() == [False, True]
+    pd.DataFrame(columns=list(ODDS_COLUMNS)).to_csv(tmp_path / "empty.csv", index=False)
+    both = _read_odds([tmp_path / "empty.csv", tmp_path / "a.csv"])
+    assert len(both) == 1 and both["odds"].tolist() == [2.0]
+    assert (
+        len(_read_odds([tmp_path / "empty.csv"])) == 0
+    )  # nothing at all is still a table
+    pd.DataFrame({"match_id": ["M1"]}).to_csv(tmp_path / "thin.csv", index=False)
+    with pytest.raises(ValueError, match=r"odds is missing columns.*\(in thin.csv\)"):
+        _read_odds([tmp_path / "a.csv", tmp_path / "thin.csv"])
+    with pytest.raises(ValueError, match="no odds file given"):
+        _read_odds([])
+
+
+# --------------------------------------------------------------------------- #
+# Every market judged against an anchored view of the market
+# --------------------------------------------------------------------------- #
+KEY = ["match_id", "market_id", "selection"]
+
+
+def consensus_board(fixtures: pd.DataFrame) -> pd.DataFrame:
+    """Every selection priced from goal rates that differ from the model's."""
+    scaled = fixtures.assign(
+        lam_home=fixtures["lam_home"] * 1.15, lam_away=fixtures["lam_away"] * 0.9
+    )
+    return price_fixtures(scaled, RHO)
+
+
+def priced_from(board: pd.DataFrame, name: str, margin: float) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "match_id": board["match_id"].to_numpy(),
+            "bookmaker": name,
+            "market_id": board["market_id"].to_numpy(),
+            "selection": board["selection"].to_numpy(),
+            "odds": np.maximum(
+                board["fair_odds"].to_numpy() / (1.0 + margin), MIN_QUOTED_ODDS
+            ),
+        }
+    )
+
+
+def consensus(fixtures: pd.DataFrame, name: str = "market_avg") -> pd.DataFrame:
+    """What a feed quotes: 1X2 and over/under 2.5 only."""
+    board = consensus_board(fixtures)
+    return priced_from(board[board["market_id"].isin(["1X2", "OU:2.5"])], name, 0.04)
+
+
+def soft(fixtures: pd.DataFrame, name: str = "betpawa") -> pd.DataFrame:
+    """A bookmaker that prices all 55 markets, 5% under the consensus."""
+    return priced_from(consensus_board(fixtures), name, 0.05)
+
+
+def both_books(fixtures: pd.DataFrame) -> pd.DataFrame:
+    return pd.concat([consensus(fixtures), soft(fixtures)], ignore_index=True)
+
+
+def test_a_price_in_a_market_nobody_quotes_in_bulk_is_judged_against_the_anchored_market() -> (
+    None
+):
+    fixtures = fixtures_frame()
+    odds = pd.concat(
+        [consensus(fixtures), generous(soft(fixtures), "M2", "DC", "home_draw", 1.5)],
+        ignore_index=True,
+    )
+    config = ValueConfig(model_weight=0.0, min_probability=0.05)
+    coupon = make_coupon(
+        fixtures, odds, rho=RHO, config=config, anchor="market_avg",
+        bet_at=["betpawa"], generated_at=STAMP,
+    )  # fmt: skip
+    assert coupon.anchor_book == "market_avg" and coupon.n_anchored == 3
+    assert coupon.bets[KEY].values.tolist() == [["M2", "DC", "home_draw"]]
+    bet = coupon.bets.iloc[0]
+    assert bet["reference_source"] == "market-implied"
+    truth = consensus_board(fixtures).set_index(KEY)["probability"]
+    assert bet["p_final"] == pytest.approx(truth[("M2", "DC", "home_draw")], abs=1e-6)
+    assert (
+        abs(bet["probability"] - bet["p_final"]) > 0.01
+    )  # the model saw it differently
+    assert "market_avg" not in set(
+        coupon.offers["bookmaker"]
+    )  # the anchor is not for sale
+    assert len(coupon.offers) == len(
+        consensus_board(fixtures)
+    )  # every selection priced
+
+
+def test_the_reference_book_keeps_its_own_view_where_it_quotes_and_the_board_fills_the_rest() -> (
+    None
+):
+    fixtures = fixtures_frame()
+    coupon = make_coupon(
+        fixtures, both_books(fixtures), rho=RHO, config=ValueConfig(model_weight=0.0),
+        reference_bookmaker="market_avg", anchor="market_avg", bet_at=["betpawa"],
+        generated_at=STAMP,
+    )  # fmt: skip
+    sources = coupon.offers.groupby("market_id")["reference_source"].agg(set)
+    assert sources["1X2"] == {"reference book"} and sources["OU:2.5"] == {
+        "reference book"
+    }
+    assert sources["BTTS"] == {"market-implied"} and sources["DC"] == {"market-implied"}
+    assert sources["CS"] == {"market-implied"}  # even an exact score has a market view
+
+
+def test_the_reference_books_own_probability_wins_over_the_anchored_boards() -> None:
+    fixtures = fixtures_frame()
+    own = price_fixtures(
+        fixtures, RHO
+    )  # the reference book quotes the model's own view
+    quoted_by_sharp = own[own["market_id"].isin(["1X2", "OU:2.5"])]
+    odds = pd.concat(
+        [
+            consensus(fixtures),
+            priced_from(quoted_by_sharp, "sharp", 0.02),
+            soft(fixtures),
+        ],
+        ignore_index=True,
+    )
+    coupon = make_coupon(
+        fixtures, odds, rho=RHO, config=ValueConfig(model_weight=0.0),
+        reference_bookmaker="sharp", anchor="market_avg", bet_at=["betpawa"],
+        generated_at=STAMP,
+    )  # fmt: skip
+    offers = coupon.offers.set_index(KEY)
+    assert offers.index.is_unique
+    board = consensus_board(fixtures).set_index(KEY)["probability"]
+    reference = own.set_index(KEY)["probability"]
+    quoted = offers[offers["reference_source"] == "reference book"]
+    assert set(quoted.index.get_level_values("market_id")) == {"1X2", "OU:2.5"}
+    np.testing.assert_allclose(
+        quoted["p_reference"], reference.loc[quoted.index], atol=1e-9
+    )
+    assert (quoted["p_reference"] - board.loc[quoted.index]).abs().max() > 0.01
+    rest = offers[offers["reference_source"] == "market-implied"]
+    assert len(rest) + len(quoted) == len(offers)
+    np.testing.assert_allclose(rest["p_reference"], board.loc[rest.index], atol=1e-5)
+
+
+def test_a_fixture_the_anchor_cannot_fit_is_judged_by_the_bookmakers_own_prices() -> (
+    None
+):
+    fixtures = fixtures_frame()
+    avg = consensus(fixtures)
+    odds = pd.concat([avg[avg["match_id"] != "M3"], soft(fixtures)], ignore_index=True)
+    coupon = make_coupon(
+        fixtures, odds, rho=RHO, config=ValueConfig(model_weight=0.0),
+        anchor="market_avg", bet_at=["betpawa"], generated_at=STAMP,
+    )  # fmt: skip
+    assert coupon.n_anchored == 2
+    assert (
+        "1 of 3 fixtures have no complete 1X2 and over/under 2.5 prices from market_avg: "
+        "judged by the bookmakers' own prices instead"
+    ) in coupon.notes
+    sources = coupon.offers.groupby("match_id")["reference_source"].agg(set)
+    assert sources["M1"] == sources["M2"] == {"market-implied"}
+    assert sources["M3"] <= {"own prices", "assumed margin"}
+
+
+def test_an_anchor_with_no_prices_is_reported_and_the_coupon_still_builds() -> None:
+    fixtures = fixtures_frame()
+    coupon = make_coupon(
+        fixtures, soft(fixtures), rho=RHO, config=ValueConfig(model_weight=0.0),
+        anchor="market_avg", generated_at=STAMP,
+    )  # fmt: skip
+    assert "Anchor bookmaker 'market_avg' has no prices" in coupon.notes
+    assert coupon.anchor_book == "market_avg" and coupon.n_anchored == 0
+    assert len(coupon.offers) > 0 and "market-implied" not in set(
+        coupon.offers["reference_source"]
+    )
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.5, 1.0])
+def test_a_refunded_stake_is_priced_on_the_same_blend_as_the_win(weight: float) -> None:
+    fixtures = fixtures_frame()
+    coupon = make_coupon(
+        fixtures, both_books(fixtures), rho=RHO, config=ValueConfig(model_weight=weight),
+        anchor="market_avg", bet_at=["betpawa"], generated_at=STAMP,
+    )  # fmt: skip
+    offers = coupon.offers.set_index(KEY)
+    board = consensus_board(fixtures).set_index(KEY)["push_probability"]
+    model = price_fixtures(fixtures, RHO).set_index(KEY)["push_probability"]
+    key = ("M1", "DNB", "home")
+    assert board[key] > 0.05  # a draw refunds draw-no-bet
+    expected = (1.0 - weight) * board[key] + weight * model[key]
+    assert offers.loc[key, "push_probability"] == pytest.approx(expected, abs=1e-6)
+    other = ("M1", "1X2", "home")  # quoted directly or not, it has no refund
+    assert offers.loc[other, "push_probability"] == pytest.approx(0.0)
+
+
+def test_without_an_anchor_the_offers_carry_nothing_extra() -> None:
+    fixtures = fixtures_frame()
+    coupon = make_coupon(fixtures, book(fixtures), rho=RHO, config=TRUST_MODEL)
+    assert coupon.anchor_book is None and coupon.n_anchored == 0
+    assert not {"p_anchor", "push_anchor", "reference_kind"} & set(
+        coupon.offers.columns
+    )
+
+
+def test_an_anchor_needs_a_name_and_a_known_way_of_removing_the_margin() -> None:
+    fixtures = fixtures_frame()
+    with pytest.raises(ValueError, match="anchor names no bookmaker"):
+        make_coupon(fixtures, book(fixtures), rho=RHO, anchor="  ")
+    with pytest.raises(ValueError, match="unknown margin-removal method"):
+        make_coupon(fixtures, book(fixtures), rho=RHO, demargin="nope")
+
+
+def test_the_method_that_removes_the_margin_reaches_the_anchor() -> None:
+    fixtures = fixtures_frame()
+    odds = both_books(fixtures)
+    config = ValueConfig(model_weight=0.0)
+    kwargs = {
+        "rho": RHO,
+        "config": config,
+        "anchor": "market_avg",
+        "bet_at": ["betpawa"],
+    }
+    proportional = make_coupon(fixtures, odds, **kwargs, demargin="proportional").offers
+    power = make_coupon(fixtures, odds, **kwargs, demargin="power").offers
+    assert not np.allclose(proportional["p_reference"], power["p_reference"], atol=1e-6)
+
+
+def test_summaries_of_several_bookmakers_are_not_offered_as_places_to_bet() -> None:
+    fixtures = fixtures_frame()
+    odds = pd.concat(
+        [consensus(fixtures), consensus(fixtures, "market_best")], ignore_index=True
+    )
+    free = make_coupon(fixtures, odds, rho=RHO, config=TRUST_MODEL)
+    assert (
+        "market_avg, market_best summarise several bookmakers, so nobody offers "
+        "those prices: use --bet-at to choose where you bet"
+    ) in free.notes
+    named = make_coupon(
+        fixtures, odds, rho=RHO, config=TRUST_MODEL, bet_at=["market_best"]
+    )
+    assert not any("summarise" in note for note in named.notes)
+    plain = make_coupon(fixtures, book(fixtures), rho=RHO, config=TRUST_MODEL)
+    assert not any("summarise" in note for note in plain.notes)
+    assert set(SUMMARY_BOOKS) <= set(
+        BOOK_LABELS.values()
+    )  # the names the feed really uses
+
+
+def test_a_missing_reference_book_lists_the_books_there_are() -> None:
+    fixtures = fixtures_frame()
+    odds = pd.concat(
+        [book(fixtures, "sharp"), book(fixtures, "soft")], ignore_index=True
+    )
+    coupon = make_coupon(fixtures, odds, rho=RHO, reference_bookmaker="Pinnacle")
+    assert (
+        "Reference bookmaker 'pinnacle' has no prices (the odds have: sharp, soft): "
+        "each bookmaker is judged by its own prices"
+    ) in coupon.notes
+
+
+# --------------------------------------------------------------------------- #
+# Limits on chance and odds, and what they hold back
+# --------------------------------------------------------------------------- #
+def chance(fixtures: pd.DataFrame, match: str, market: str, selection: str) -> float:
+    table = price_fixtures(fixtures, RHO).set_index(KEY)["probability"]
+    return float(table[(match, market, selection)])
+
+
+def with_edge(
+    fixtures: pd.DataFrame,
+    odds: pd.DataFrame,
+    match: str,
+    market: str,
+    selection: str,
+    edge: float,
+) -> pd.DataFrame:
+    """Prices the selection so that a model that is right earns ``edge`` per unit."""
+    price = round((1.0 + edge) / chance(fixtures, match, market, selection), 2)
+    return priced_at(odds, match, market, selection, price)
+
+
+def test_prices_held_back_by_the_limits_are_counted_and_named() -> None:
+    fixtures = fixtures_frame()
+    odds = with_edge(fixtures, book(fixtures), "M1", "OU:3.5", "over", 0.30)
+    odds = with_edge(fixtures, odds, "M1", "OU:4.5", "under", 0.30)
+    config = ValueConfig(model_weight=1.0, min_probability=0.35, min_odds=1.60)
+    assert chance(fixtures, "M1", "OU:3.5", "over") < 0.35  # too unlikely
+    assert 1.0 / chance(fixtures, "M1", "OU:4.5", "under") < 1.60  # too short a price
+    coupon = make_coupon(fixtures, odds, rho=RHO, config=config, generated_at=STAMP)
+    assert coupon.bets.empty
+    assert held_back(coupon.offers, config) == (1, 1)
+    text = format_coupon(coupon)
+    assert "No value bets" in text
+    assert (
+        "Held back by your limits (edge of at least 4%): 1 with a win chance below 35%, "
+        "1 priced outside 1.60 to 8.00."
+    ) in text.split("\n")
+    assert "Win chance at least 35% · odds 1.60 to 8.00" in text
+
+
+def test_the_held_back_line_follows_the_bets() -> None:
+    fixtures = fixtures_frame()
+    odds = with_edge(fixtures, book(fixtures), "M1", "OU:3.5", "over", 0.30)
+    odds = with_edge(fixtures, odds, "M2", "BTTS", "yes", 0.30)
+    config = ValueConfig(model_weight=1.0, min_probability=0.35)
+    lines = format_coupon(
+        make_coupon(fixtures, odds, rho=RHO, config=config, generated_at=STAMP)
+    ).split("\n")
+    held = (
+        "Held back by your limits (edge of at least 4%): 1 with a win chance below 35%."
+    )
+    assert held in lines
+    first_bet = next(i for i, line in enumerate(lines) if line.startswith("1) "))
+    footer = next(
+        i for i, line in enumerate(lines) if line.startswith("Edge is the expected")
+    )
+    assert first_bet < lines.index(held) < footer
+
+
+def test_nothing_is_said_about_limits_that_held_nothing_back() -> None:
+    assert "Held back" not in format_coupon(planted_coupon())
+
+
+def test_held_back_counts_only_what_clears_the_minimum_edge() -> None:
+    config = ValueConfig(min_edge=0.04)
+    offers = pd.DataFrame(
+        {
+            "status": ["low_probability", "odds_out_of_range", "below_min_edge", "bet",
+                       "low_probability", "odds_out_of_range", "invalid_odds"],
+            "edge": [0.10, 0.10, 0.01, 0.20, 0.03, 0.04, float("nan")],
+        }
+    )  # fmt: skip
+    assert held_back(offers, config) == (1, 2)  # an edge of exactly 4% counts
+    assert held_back(offers, ValueConfig(min_edge=0.0)) == (2, 2)
+    assert held_back(pd.DataFrame(), config) == (0, 0)
+    assert held_back(offers.drop(columns="status"), config) == (0, 0)
+    assert held_back(offers.assign(edge=[-0.1] * 7), ValueConfig(min_edge=0.0)) == (
+        0,
+        0,
+    )
+
+
+def test_the_text_states_the_limits_and_the_market_view() -> None:
+    fixtures = fixtures_frame()
+    config = ValueConfig(
+        model_weight=0.0, min_probability=0.55, max_odds=3.0, min_edge=0.025
+    )
+    text = format_coupon(
+        make_coupon(
+            fixtures,
+            both_books(fixtures),
+            rho=RHO,
+            config=config,
+            anchor="market_avg",
+            bet_at=["betpawa"],
+            generated_at=STAMP,
+        )
+    )
+    assert "No value bets" in text  # the book is fairly priced against the market
+    assert "Model weight 0% (default) · 0.25× Kelly · min edge 2.5%" in text
+    assert "Win chance at least 55% · odds 1.30 to 3.00" in text
+    assert (
+        "Market view: market_avg prices of 1X2 and over/under 2.5, fitted for 3 of 3 fixtures"
+    ) in text
+    plain = format_coupon(planted_coupon())
+    assert "Market view" not in plain
+    assert "Win chance at least 5% · odds 1.30 to 8.00" in plain
+
+
+def test_the_text_says_for_how_many_fixtures_the_market_view_was_fitted() -> None:
+    fixtures = fixtures_frame()
+    avg = consensus(fixtures)
+    odds = pd.concat([avg[avg["match_id"] != "M3"], soft(fixtures)], ignore_index=True)
+    coupon = make_coupon(
+        fixtures, odds, rho=RHO, config=ValueConfig(model_weight=0.0),
+        anchor="market_avg", bet_at=["betpawa"], generated_at=STAMP,
+    )  # fmt: skip
+    assert (coupon.n_anchored, coupon.n_fixtures) == (2, 3)
+    assert "fitted for 2 of 3 fixtures" in format_coupon(coupon)
+
+
+# --------------------------------------------------------------------------- #
+# The new command-line flags
+# --------------------------------------------------------------------------- #
+@pytest.mark.usefixtures("isolated_logging")
+def test_the_command_asks_for_likely_outcomes_at_short_prices_unless_told_otherwise(
+    tmp_path: Path, artifacts: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert (COUPON_MIN_PROBABILITY, COUPON_MAX_ODDS) == (0.5, 3.0)
+    args = [
+        *real_inputs(tmp_path, artifacts),
+        *common(tmp_path, artifacts),
+        "--weight",
+        "0",
+    ]
+    assert main(args) == 0
+    assert "Win chance at least 50% · odds 1.30 to 3.00" in capsys.readouterr().out
+    record = pd.read_csv(next((tmp_path / "out").glob("bets_*.csv")))
+    assert (record["p_final"] >= 0.5 - 1e-9).all() and (
+        record["odds"] <= 3.0 + 1e-9
+    ).all()
+    wide = [*args, "--min-probability", "0.1", "--max-odds", "8", "--min-odds", "1.5",
+            "--bets-per-match", "2"]  # fmt: skip
+    assert main(wide) == 0
+    assert "Win chance at least 10% · odds 1.50 to 8.00" in capsys.readouterr().out
+    assert main(args[:-2] + ["--weight", "0", "--min-probability", "0.9"]) == 0
+    assert "No value bets" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_several_odds_files_are_joined_and_an_anchor_can_be_named(
+    tmp_path: Path, artifacts: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    inputs = real_inputs(tmp_path, artifacts)
+    odds = pd.read_csv(tmp_path / "odds.csv")
+    odds.iloc[: len(odds) // 2].to_csv(tmp_path / "first.csv", index=False)
+    odds.iloc[len(odds) // 2 :].to_csv(tmp_path / "second.csv", index=False)
+    rest = [*common(tmp_path, artifacts), "--anchor", "sim_sharp", "--bet-at", "sim_soft",
+            "--weight", "0", "--min-probability", "0.2", "--max-odds", "8"]  # fmt: skip
+    assert main([*inputs, *rest]) == 0
+    whole = capsys.readouterr().out
+    split = [
+        "--fixtures",
+        inputs[1],
+        "--odds",
+        str(tmp_path / "first.csv"),
+        str(tmp_path / "second.csv"),
+    ]
+    assert main([*split, *rest]) == 0
+    joined = capsys.readouterr().out
+    assert whole == joined
+    assert (
+        "Market view: sim_sharp prices of 1X2 and over/under 2.5, fitted for 6 of 6 fixtures"
+        in whole
+    )
+    record = pd.read_csv(next((tmp_path / "out").glob("bets_*.csv")))
+    assert record["bookmaker"].isin(["sim_soft"]).all()
+    assert set(record["reference_source"]) <= {"market-implied"}
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_limits_that_make_no_sense_are_refused_with_exit_code_one(
+    tmp_path: Path, artifacts: dict[str, Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    args = [*real_inputs(tmp_path, artifacts), *common(tmp_path, artifacts)]
+    cases = (
+        (["--min-probability", "1.5"], "min_probability must be in [0, 1)"),
+        (["--max-odds", "1.1"], "need 1 < min_odds < max_odds"),
+        (["--min-odds", "0.9"], "need 1 < min_odds < max_odds"),
+        (["--bets-per-match", "0"], "max_bets_per_match must be at least 1"),
+    )
+    with caplog.at_level(logging.ERROR):
+        for flags, message in cases:
+            caplog.clear()
+            assert main([*args, *flags]) == 1, flags
+            assert message in caplog.text, (flags, caplog.text)
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_a_second_odds_file_without_the_odds_columns_is_named(
+    tmp_path: Path, artifacts: dict[str, Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    inputs = real_inputs(tmp_path, artifacts)
+    pd.DataFrame({"match_id": ["a"]}).to_csv(tmp_path / "thin.csv", index=False)
+    args = [*inputs, str(tmp_path / "thin.csv"), *common(tmp_path, artifacts)]
+    with caplog.at_level(logging.ERROR):
+        assert main(args) == 1
+    assert "odds is missing columns" in caplog.text and "thin.csv" in caplog.text
+
+
+def test_the_margin_removal_method_is_checked_by_the_command_line() -> None:
+    with pytest.raises(SystemExit) as stopped:
+        main(["--demo", "--demargin", "nope"])
+    assert stopped.value.code == 2
